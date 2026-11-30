@@ -1,0 +1,37 @@
+services:
+  caddy:
+    image: caddy:2
+    ports: ["80:80", "443:443"]
+    environment:
+      - DOMAIN=${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./upstreams:/etc/caddy/upstreams:ro
+      - caddy_data:/data
+
+  backend-blue:
+    image: ghcr.io/pr-obably-fine/backend:${BACKEND_BLUE_TAG:-dev}
+    env_file: .env
+    mem_limit: 700m
+  backend-green:
+    image: ghcr.io/pr-obably-fine/backend:${BACKEND_GREEN_TAG:-dev}
+    env_file: .env
+    mem_limit: 700m
+
+  frontend-blue:
+    image: ghcr.io/pr-obably-fine/frontend:${FRONTEND_BLUE_TAG:-dev}
+    mem_limit: 300m
+  frontend-green:
+    image: ghcr.io/pr-obably-fine/frontend:${FRONTEND_GREEN_TAG:-dev}
+    mem_limit: 300m
+
+  postgres:
+    image: postgres:18
+    env_file: .env
+    volumes:
+      - pgdata:/var/lib/postgresql
+    # ports 없음: DB는 외부에 열지 않음
+
+volumes:
+  caddy_data:
+  pgdata:
