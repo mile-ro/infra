@@ -1,0 +1,15 @@
+# local only: GHCR 이미지 대신 whoami
+services:
+  backend-blue:
+    image: traefik/whoami:v1.11.0
+    command: ["--port", "8080", "--name", "backend-blue"]
+  backend-green:
+    image: traefik/whoami:v1.11.0
+    command: ["--port", "8080", "--name", "backend-green"]
+
+  frontend-blue:
+    image: traefik/whoami:v1.11.0
+    command: ["--port", "3000", "--name", "frontend-blue"]
+  frontend-green:
+    image: traefik/whoami:v1.11.0
+    command: ["--port", "3000", "--name", "frontend-green"]
