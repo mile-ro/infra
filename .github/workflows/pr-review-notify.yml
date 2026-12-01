@@ -1,0 +1,89 @@
+name: PR 리뷰 요청 디스코드 알림
+
+# PR이 열리거나 리뷰어가 지정되면 디스코드 채널로 알림을 보냅니다.
+# 이벤트가 연달아 오면(PR 생성 직후 리뷰어 지정 등) 마지막 이벤트 하나만 30초 뒤에 보내고,
+# 그 시점의 리뷰어 전원을 멘션합니다. 리뷰어가 없는 PR은 알리지 않습니다.
+#
+# 필요한 설정 (Settings > Secrets and variables > Actions)
+# - Secret   DISCORD_PR_WEBHOOK_URL : 디스코드 웹훅 URL
+# - Variable DISCORD_USER_MAP       : (선택) GitHub 아이디 → 디스코드 유저 ID JSON
+#     예) {"tomchaccom":"123456789012345678"}
+#     없으면 멘션 대신 GitHub 아이디를 글자로 표시합니다.
+
+on:
+  pull_request_target:
+    types: [opened, ready_for_review, review_requested]
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: pr-review-notify-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 디스코드로 알림 보내기
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBHOOK_URL: ${{ secrets.DISCORD_PR_WEBHOOK_URL }}
+          USER_MAP: ${{ vars.DISCORD_USER_MAP }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${WEBHOOK_URL}" ]; then
+            echo "::warning::DISCORD_PR_WEBHOOK_URL 시크릿이 없어 알림을 건너뜁니다."
+            exit 0
+          fi
+
+          # 30초 안에 같은 PR의 이벤트가 또 오면 이 실행은 취소되고 새 실행이 보냅니다.
+          sleep 30
+
+          pr=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")
+          if [ "$(jq -r '.draft' <<<"${pr}")" = "true" ] || [ "$(jq -r '.state' <<<"${pr}")" != "open" ]; then
+            echo "Draft이거나 닫힌 PR이라 건너뜁니다."
+            exit 0
+          fi
+
+          # 리뷰어가 없으면 보내지 않습니다. 리뷰어를 지정하는 순간 다시 실행돼 알림이 갑니다.
+          if [ "$(jq '(.requested_reviewers | length) + (.requested_teams | length)' <<<"${pr}")" -eq 0 ]; then
+            echo "지정된 리뷰어가 없어 건너뜁니다."
+            exit 0
+          fi
+
+          created=$(date -d "$(jq -r '.created_at' <<<"${pr}")" +%s)
+          if [ $(( $(date +%s) - created )) -lt 300 ]; then
+            headline="🆕 새 PR이 올라왔어요"
+          else
+            headline="👀 리뷰 요청이 왔어요"
+          fi
+
+          map="${USER_MAP:-}"
+          [ -z "${map}" ] && map="{}"
+
+          payload=$(jq -n --arg headline "${headline}" --arg repo "${REPO}" \
+            --argjson pr "${pr}" --argjson map "${map}" '
+            def who($l): if ($map[$l] // "") != "" then "<@\($map[$l])>" else "`@\($l)`" end;
+            ($pr.requested_reviewers | map(.login)) as $reviewers
+            | (($reviewers | map(who(.))) + ($pr.requested_teams | map("`@\(.name)` 팀"))) as $targets
+            | (($pr.body // "") | gsub("(?s)<!--.*?-->"; "") | gsub("\r"; "") | gsub("\n{3,}"; "\n\n") | ltrimstr("\n") | rtrimstr("\n")) as $body
+            | {
+                content: "\($headline) — \($targets | join(" "))",
+                allowed_mentions: { parse: [], users: ($reviewers | map($map[.] // empty) | map(select(. != ""))) },
+                embeds: [{
+                  author: { name: "GitHub", url: "https://github.com", icon_url: "https://github.githubassets.com/favicons/favicon.png" },
+                  title: "#\($pr.number) \($pr.title)",
+                  url: $pr.html_url,
+                  description: (if ($body | length) > 300 then ($body[0:300] + "…") elif ($body | length) == 0 then "(본문 없음)" else $body end),
+                  image: { url: "https://opengraph.githubassets.com/\($pr.head.sha)/\($repo)/pull/\($pr.number)" },
+                  footer: { text: "작성자 \($pr.user.login) · \($repo) · \($pr.head.ref) → \($pr.base.ref)", icon_url: $pr.user.avatar_url }
+                }]
+              }')
+
+          curl -fsS -X POST -H "Content-Type: application/json" \
+            --data "${payload}" "${WEBHOOK_URL}"
+          echo "디스코드 알림을 보냈어요."
