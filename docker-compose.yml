@@ -1,6 +1,7 @@
 services:
   caddy:
     image: caddy:2
+    restart: unless-stopped
     ports: ["80:80", "443:443"]
     environment:
       - DOMAIN=${DOMAIN}
@@ -9,24 +10,30 @@ services:
       - ./upstreams:/etc/caddy/upstreams:ro
       - caddy_data:/data
 
+  # unless-stopped: 죽거나 재부팅되면 다시 켜고, deploy.sh가 stop한 쪽은 꺼진 채로 둔다
   backend-blue:
     image: ghcr.io/pr-obably-fine/backend:${BACKEND_BLUE_TAG:-dev}
+    restart: unless-stopped
     env_file: .env
     mem_limit: 700m
   backend-green:
     image: ghcr.io/pr-obably-fine/backend:${BACKEND_GREEN_TAG:-dev}
+    restart: unless-stopped
     env_file: .env
     mem_limit: 700m
 
   frontend-blue:
     image: ghcr.io/pr-obably-fine/frontend:${FRONTEND_BLUE_TAG:-dev}
+    restart: unless-stopped
     mem_limit: 300m
   frontend-green:
     image: ghcr.io/pr-obably-fine/frontend:${FRONTEND_GREEN_TAG:-dev}
+    restart: unless-stopped
     mem_limit: 300m
 
   postgres:
     image: postgres:18
+    restart: unless-stopped
     env_file: .env
     volumes:
       - pgdata:/var/lib/postgresql
