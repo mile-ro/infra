@@ -1,3 +1,0 @@
-handle /api/* {
-	reverse_proxy backend-blue:8080
-}

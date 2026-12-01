@@ -1,17 +1,35 @@
 #!/usr/bin/env bash
-# usage: ./deploy.sh <backend|frontend> <tag>
+# usage: ./deploy.sh init                  # upstreams/*.caddy 없으면 blue로 생성
+#        ./deploy.sh <backend|frontend> <tag>
 # 쉬고 있는 쪽(blue/green)에 새 태그를 띄우고, 헬스 체크를 통과하면 Caddy를 그쪽으로 돌린다.
 set -euo pipefail
 
-SERVICE=${1:-}
-TAG=${2:-}
 HEALTH_RETRIES=${HEALTH_RETRIES:-30}   # 2초 간격
 DRAIN_SECONDS=${DRAIN_SECONDS:-5}      # 전환 후 이전 쪽 요청이 끝날 때까지 기다리는 시간
 
-[[ $SERVICE =~ ^(backend|frontend)$ ]] || { echo "usage: $0 <backend|frontend> <tag>"; exit 1; }
+cd "$(dirname "$0")"
+
+# upstreams/*.caddy는 서버마다 지금 살아 있는 쪽이 달라서 git에 올리지 않고 여기서 만든다
+write_upstream() { # $1 = backend|frontend, $2 = blue|green
+  mkdir -p upstreams
+  case $1 in
+    backend)  printf 'handle /api/* {\n\treverse_proxy backend-%s:8080\n}\n' "$2" ;;
+    frontend) printf 'handle {\n\treverse_proxy frontend-%s:3000\n}\n' "$2" ;;
+  esac > "upstreams/$1.caddy"
+}
+
+if [[ ${1:-} == init ]]; then
+  for s in backend frontend; do
+    [[ -f upstreams/$s.caddy ]] || { write_upstream "$s" blue; echo "created upstreams/$s.caddy (blue)"; }
+  done
+  exit 0
+fi
+
+SERVICE=${1:-}
+TAG=${2:-}
+[[ $SERVICE =~ ^(backend|frontend)$ ]] || { echo "usage: $0 init | $0 <backend|frontend> <tag>"; exit 1; }
 [[ $TAG =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid tag: $TAG"; exit 1; }
 
-cd "$(dirname "$0")"
 START=$(date +%s)
 log() { echo "[deploy $SERVICE:$TAG +$(( $(date +%s) - START ))s] $*"; }
 
@@ -27,6 +45,7 @@ fi
 
 # 2. 지금 살아 있는 쪽과 반대쪽 정하기
 UPSTREAM=upstreams/$SERVICE.caddy
+[[ -f $UPSTREAM ]] || write_upstream "$SERVICE" blue
 if grep -q "$SERVICE-blue" "$UPSTREAM"; then
   OLD=blue; NEW=green
 else
@@ -64,7 +83,7 @@ if [[ $healthy != 1 ]]; then
 fi
 
 # 5. Caddy를 새 쪽으로 전환
-sed -i "s/$SERVICE-$OLD/$SERVICE-$NEW/" "$UPSTREAM"
+write_upstream "$SERVICE" "$NEW"
 docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
 log "switched to $NEW"
 

@@ -1,3 +1,0 @@
-handle {
-	reverse_proxy frontend-blue:3000
-}
