@@ -49,36 +49,21 @@ jobs:
             exit 0
           fi
 
-          created=$(date -d "$(jq -r '.created_at' <<<"${pr}")" +%s)
-          if [ $(( $(date +%s) - created )) -lt 300 ]; then
-            headline="🆕 새 PR이 올라왔어요"
-          else
-            headline="👀 리뷰 요청이 왔어요"
-          fi
-
           map="${USER_MAP:-}"
           [ -z "${map}" ] && map="{}"
 
-          payload=$(jq -n --arg headline "${headline}" --arg repo "${REPO}" \
-            --argjson pr "${pr}" --argjson map "${map}" '
+          payload=$(jq -n --arg repo "${REPO##*/}" --argjson pr "${pr}" --argjson map "${map}" '
             def who($l): if ($map[$l] // "") != "" then "<@\($map[$l])>" else "`@\($l)`" end;
             ($pr.requested_reviewers | map(.login)) as $reviewers
             | (($reviewers | map(who(.))) + ($pr.requested_teams | map("`@\(.name)` 팀"))) as $targets
             | {
-                content: (if ($targets | length) > 0
-                          then "\($headline) — \($targets | join(" "))"
-                          else "\($headline) — 아직 지정된 리뷰어가 없어요" end),
-                allowed_mentions: { parse: [], users: ($reviewers | map($map[.] // empty) | map(select(. != ""))) },
-                embeds: [{
-                  title: "#\($pr.number) \($pr.title)",
-                  url: $pr.html_url,
-                  color: 5793266,
-                  fields: [
-                    { name: "레포", value: $repo, inline: true },
-                    { name: "작성자", value: who($pr.user.login), inline: true },
-                    { name: "브랜치", value: "`\($pr.head.ref)` → `\($pr.base.ref)`", inline: false }
-                  ]
-                }]
+                content: ([
+                  "🔗 [\($repo) #\($pr.number) \($pr.title)](<\($pr.html_url)>)",
+                  "리뷰어 : \(if ($targets | length) > 0 then ($targets | join(" ")) else "아직 지정 안 됨" end)",
+                  "작성자 : \(who($pr.user.login))",
+                  "PR 리뷰 부탁드립니다!!"
+                ] | join("\n")),
+                allowed_mentions: { parse: [], users: ($reviewers | map($map[.] // empty) | map(select(. != ""))) }
               }')
 
           curl -fsS -X POST -H "Content-Type: application/json" \
