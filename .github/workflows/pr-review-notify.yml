@@ -70,18 +70,17 @@ jobs:
             def who($l): if ($map[$l] // "") != "" then "<@\($map[$l])>" else "`@\($l)`" end;
             ($pr.requested_reviewers | map(.login)) as $reviewers
             | (($reviewers | map(who(.))) + ($pr.requested_teams | map("`@\(.name)` 팀"))) as $targets
+            | (($pr.body // "") | gsub("(?s)<!--.*?-->"; "") | gsub("\r"; "") | gsub("\n{3,}"; "\n\n") | ltrimstr("\n") | rtrimstr("\n")) as $body
             | {
-                content: "\($headline) — \($targets | join(" "))",
+                content: "\($headline) — \($targets | join(" "))\n작성자 : \(who($pr.user.login))",
                 allowed_mentions: { parse: [], users: ($reviewers | map($map[.] // empty) | map(select(. != ""))) },
                 embeds: [{
+                  author: { name: "GitHub", url: "https://github.com", icon_url: "https://github.githubassets.com/favicons/favicon.png" },
                   title: "#\($pr.number) \($pr.title)",
                   url: $pr.html_url,
-                  color: 5793266,
-                  fields: [
-                    { name: "레포", value: $repo, inline: true },
-                    { name: "작성자", value: who($pr.user.login), inline: true },
-                    { name: "브랜치", value: "`\($pr.head.ref)` → `\($pr.base.ref)`", inline: false }
-                  ]
+                  description: (if ($body | length) > 300 then ($body[0:300] + "…") elif ($body | length) == 0 then "(본문 없음)" else $body end),
+                  image: { url: "https://opengraph.githubassets.com/\($pr.head.sha)/\($repo)/pull/\($pr.number)" },
+                  footer: { text: "\($repo) · \($pr.head.ref) → \($pr.base.ref)" }
                 }]
               }')
 
