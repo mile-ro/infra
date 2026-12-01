@@ -1,43 +1,37 @@
 name: PR 리뷰 요청 디스코드 알림
 
 # PR이 열리거나 리뷰어가 지정되면 디스코드 채널로 알림을 보냅니다.
-# - opened / ready_for_review: PR 생성 알림 + 지정된 리뷰어 전원 멘션
-# - review_requested: PR 생성 후에 리뷰어가 추가된 경우, 추가된 사람만 멘션
+# 이벤트가 연달아 오면(PR 생성 직후 리뷰어 지정 등) 마지막 이벤트 하나만 30초 뒤에 보내고,
+# 그 시점의 리뷰어 전원을 멘션합니다.
 #
 # 필요한 설정 (Settings > Secrets and variables > Actions)
 # - Secret   DISCORD_PR_WEBHOOK_URL : 디스코드 웹훅 URL
 # - Variable DISCORD_USER_MAP       : (선택) GitHub 아이디 → 디스코드 유저 ID JSON
-#     예) {"tomchaccom":"123456789012345678","yuchan":"234567890123456789"}
+#     예) {"tomchaccom":"123456789012345678"}
 #     없으면 멘션 대신 GitHub 아이디를 글자로 표시합니다.
 
 on:
   pull_request_target:
     types: [opened, ready_for_review, review_requested]
 
-permissions: {}
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: pr-review-notify-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   notify:
-    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     steps:
       - name: 디스코드로 알림 보내기
         env:
+          GH_TOKEN: ${{ github.token }}
           WEBHOOK_URL: ${{ secrets.DISCORD_PR_WEBHOOK_URL }}
           USER_MAP: ${{ vars.DISCORD_USER_MAP }}
-          ACTION: ${{ github.event.action }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          ALL_REVIEWERS: ${{ toJSON(github.event.pull_request.requested_reviewers.*.login) }}
-          ALL_TEAMS: ${{ toJSON(github.event.pull_request.requested_teams.*.name) }}
-          NEW_REVIEWER: ${{ github.event.requested_reviewer.login }}
-          NEW_TEAM: ${{ github.event.requested_team.name }}
         run: |
           set -euo pipefail
 
@@ -46,56 +40,43 @@ jobs:
             exit 0
           fi
 
-          # PR을 만들면서 리뷰어를 지정하면 opened와 review_requested가 함께 옵니다.
-          # 생성 직후(2분 이내)의 review_requested는 opened 알림에 포함되므로 건너뜁니다.
-          if [ "${ACTION}" = "review_requested" ]; then
-            created=$(date -d "${PR_CREATED_AT}" +%s)
-            now=$(date +%s)
-            if [ $((now - created)) -lt 120 ]; then
-              echo "PR 생성 직후의 리뷰 요청이라 opened 알림으로 대신합니다."
-              exit 0
-            fi
-            reviewers=$(jq -cn --arg r "${NEW_REVIEWER}" '[$r] | map(select(. != ""))')
-            teams=$(jq -cn --arg t "${NEW_TEAM}" '[$t] | map(select(. != ""))')
-            headline="👀 리뷰 요청이 왔어요"
-          else
-            reviewers="${ALL_REVIEWERS:-[]}"
-            teams="${ALL_TEAMS:-[]}"
-            headline="🆕 새 PR이 올라왔어요"
+          # 30초 안에 같은 PR의 이벤트가 또 오면 이 실행은 취소되고 새 실행이 보냅니다.
+          sleep 30
+
+          pr=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")
+          if [ "$(jq -r '.draft' <<<"${pr}")" = "true" ] || [ "$(jq -r '.state' <<<"${pr}")" != "open" ]; then
+            echo "Draft이거나 닫힌 PR이라 건너뜁니다."
+            exit 0
           fi
-          [ "${reviewers}" = "null" ] && reviewers="[]"
-          [ "${teams}" = "null" ] && teams="[]"
+
+          created=$(date -d "$(jq -r '.created_at' <<<"${pr}")" +%s)
+          if [ $(( $(date +%s) - created )) -lt 300 ]; then
+            headline="🆕 새 PR이 올라왔어요"
+          else
+            headline="👀 리뷰 요청이 왔어요"
+          fi
+
           map="${USER_MAP:-}"
           [ -z "${map}" ] && map="{}"
 
-          payload=$(jq -n \
-            --arg headline "${headline}" \
-            --arg repo "${REPO}" \
-            --arg number "${PR_NUMBER}" \
-            --arg title "${PR_TITLE}" \
-            --arg url "${PR_URL}" \
-            --arg author "${PR_AUTHOR}" \
-            --arg base "${BASE_REF}" \
-            --arg head "${HEAD_REF}" \
-            --argjson reviewers "${reviewers}" \
-            --argjson teams "${teams}" \
-            --argjson map "${map}" '
+          payload=$(jq -n --arg headline "${headline}" --arg repo "${REPO}" \
+            --argjson pr "${pr}" --argjson map "${map}" '
             def who($l): if ($map[$l] // "") != "" then "<@\($map[$l])>" else "`@\($l)`" end;
-            (($reviewers | map(who(.))) + ($teams | map("`@\(.)` 팀"))) as $targets
-            | ($reviewers | map($map[.] // empty) | map(select(. != ""))) as $ids
+            ($pr.requested_reviewers | map(.login)) as $reviewers
+            | (($reviewers | map(who(.))) + ($pr.requested_teams | map("`@\(.name)` 팀"))) as $targets
             | {
                 content: (if ($targets | length) > 0
                           then "\($headline) — \($targets | join(" "))"
                           else "\($headline) — 아직 지정된 리뷰어가 없어요" end),
-                allowed_mentions: { parse: [], users: $ids },
+                allowed_mentions: { parse: [], users: ($reviewers | map($map[.] // empty) | map(select(. != ""))) },
                 embeds: [{
-                  title: "#\($number) \($title)",
-                  url: $url,
+                  title: "#\($pr.number) \($pr.title)",
+                  url: $pr.html_url,
                   color: 5793266,
                   fields: [
                     { name: "레포", value: $repo, inline: true },
-                    { name: "작성자", value: who($author), inline: true },
-                    { name: "브랜치", value: "`\($head)` → `\($base)`", inline: false }
+                    { name: "작성자", value: who($pr.user.login), inline: true },
+                    { name: "브랜치", value: "`\($pr.head.ref)` → `\($pr.base.ref)`", inline: false }
                   ]
                 }]
               }')
