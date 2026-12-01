@@ -72,7 +72,7 @@ jobs:
             | (($reviewers | map(who(.))) + ($pr.requested_teams | map("`@\(.name)` 팀"))) as $targets
             | (($pr.body // "") | gsub("(?s)<!--.*?-->"; "") | gsub("\r"; "") | gsub("\n{3,}"; "\n\n") | ltrimstr("\n") | rtrimstr("\n")) as $body
             | {
-                content: "\($headline) — \($targets | join(" "))\n작성자 : \(who($pr.user.login))",
+                content: "\($headline) — \($targets | join(" "))",
                 allowed_mentions: { parse: [], users: ($reviewers | map($map[.] // empty) | map(select(. != ""))) },
                 embeds: [{
                   author: { name: "GitHub", url: "https://github.com", icon_url: "https://github.githubassets.com/favicons/favicon.png" },
@@ -80,7 +80,7 @@ jobs:
                   url: $pr.html_url,
                   description: (if ($body | length) > 300 then ($body[0:300] + "…") elif ($body | length) == 0 then "(본문 없음)" else $body end),
                   image: { url: "https://opengraph.githubassets.com/\($pr.head.sha)/\($repo)/pull/\($pr.number)" },
-                  footer: { text: "\($repo) · \($pr.head.ref) → \($pr.base.ref)" }
+                  footer: { text: "작성자 \($pr.user.login) · \($repo) · \($pr.head.ref) → \($pr.base.ref)", icon_url: $pr.user.avatar_url }
                 }]
               }')
 
