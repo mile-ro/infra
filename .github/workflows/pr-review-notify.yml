@@ -2,7 +2,7 @@ name: PR 리뷰 요청 디스코드 알림
 
 # PR이 열리거나 리뷰어가 지정되면 디스코드 채널로 알림을 보냅니다.
 # 이벤트가 연달아 오면(PR 생성 직후 리뷰어 지정 등) 마지막 이벤트 하나만 30초 뒤에 보내고,
-# 그 시점의 리뷰어 전원을 멘션합니다.
+# 그 시점의 리뷰어 전원을 멘션합니다. 리뷰어가 없는 PR은 알리지 않습니다.
 #
 # 필요한 설정 (Settings > Secrets and variables > Actions)
 # - Secret   DISCORD_PR_WEBHOOK_URL : 디스코드 웹훅 URL
@@ -49,6 +49,12 @@ jobs:
             exit 0
           fi
 
+          # 리뷰어가 없으면 보내지 않습니다. 리뷰어를 지정하는 순간 다시 실행돼 알림이 갑니다.
+          if [ "$(jq '(.requested_reviewers | length) + (.requested_teams | length)' <<<"${pr}")" -eq 0 ]; then
+            echo "지정된 리뷰어가 없어 건너뜁니다."
+            exit 0
+          fi
+
           map="${USER_MAP:-}"
           [ -z "${map}" ] && map="{}"
 
@@ -59,7 +65,7 @@ jobs:
             | {
                 content: ([
                   "🔗 [\($repo) #\($pr.number) \($pr.title)](<\($pr.html_url)>)",
-                  "리뷰어 : \(if ($targets | length) > 0 then ($targets | join(" ")) else "아직 지정 안 됨" end)",
+                  "리뷰어 : \($targets | join(" "))",
                   "작성자 : \(who($pr.user.login))",
                   "PR 리뷰 부탁드립니다!!"
                 ] | join("\n")),
