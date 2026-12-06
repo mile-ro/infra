@@ -12,6 +12,8 @@ export MSYS_NO_PATHCONV=1   # 윈도 Git Bash에서 /etc/... 경로가 바뀌지
 HEALTH_RETRIES=${HEALTH_RETRIES:-45}   # 2초 간격 → 최대 90초 (로컬 측정: 기동 약 16초)
 DRAIN_SECONDS=${DRAIN_SECONDS:-5}      # Caddy에서 뺀 뒤, 그 자리로 가던 요청이 끝날 때까지 기다리는 시간
 
+LOCK_WAIT_SECONDS=${LOCK_WAIT_SECONDS:-600}  # 앞 배포를 기다리는 최대 시간 (2개 롤링 최악 약 4분)
+
 cd "$(dirname "$0")"
 
 SERVICE=${1:-}
@@ -21,6 +23,19 @@ TAG=${2:-}
 
 START=$(date +%s)
 log() { echo "[deploy $SERVICE:$TAG +$(( $(date +%s) - START ))s] $*"; }
+
+# 0. 한 서버에서 배포는 한 번에 하나만 (backend·frontend가 동시에 머지되면 둘 다 .env를 고치다 한쪽 태그가 사라진다)
+#    GitHub Actions의 concurrency는 레포 안에서만 막아서, 레포가 다른 둘은 여기서 막는다
+#    flock은 프로세스가 죽으면 잠금이 저절로 풀린다. 윈도 Git Bash에는 flock이 없어서 로컬에서만 건너뛴다
+if command -v flock >/dev/null 2>&1; then
+  exec 9>.deploy.lock
+  if ! flock -n 9; then
+    log "another deploy is running, waiting up to ${LOCK_WAIT_SECONDS}s"
+    flock -w "$LOCK_WAIT_SECONDS" 9 || { log "lock timeout, nothing changed"; exit 1; }
+  fi
+else
+  log "WARN: no flock (local only), deploys are not serialized"
+fi
 
 case $SERVICE in
   backend)  PORT=8080; HEALTH_PATH=/actuator/health; ROUTE='/api/*' ;;
