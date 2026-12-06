@@ -1,3 +1,2 @@
 .env
 upstreams/*.caddy
-.deploy.lock

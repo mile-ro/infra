@@ -26,14 +26,19 @@ log() { echo "[deploy $SERVICE:$TAG +$(( $(date +%s) - START ))s] $*"; }
 
 # 0. 한 서버에서 배포는 한 번에 하나만 (backend·frontend가 동시에 머지되면 둘 다 .env를 고치다 한쪽 태그가 사라진다)
 #    GitHub Actions의 concurrency는 레포 안에서만 막아서, 레포가 다른 둘은 여기서 막는다
-#    flock은 프로세스가 죽으면 잠금이 저절로 풀린다. 윈도 Git Bash에는 flock이 없어서 로컬에서만 건너뛴다
-if command -v flock >/dev/null 2>&1; then
-  exec 9>.deploy.lock
-  if ! flock -n 9; then
-    log "another deploy is running, waiting up to ${LOCK_WAIT_SECONDS}s"
-    flock -w "$LOCK_WAIT_SECONDS" 9 || { log "lock timeout, nothing changed"; exit 1; }
+#    - 잠금 대상은 파일이 아니라 이 폴더: 잠금 파일이 없으니 누가 root로 한 번 돌려도 소유자 때문에 막히지 않는다
+#    - flock이 잠금을 쥐고 이 스크립트를 자식으로 다시 실행한다. -o로 자식에게 잠금을 넘기지 않아서,
+#      docker 같은 자식 프로세스가 남아도 이 스크립트가 끝나면 바로 풀린다
+#    윈도 Git Bash에는 flock이 없어서 로컬에서만 건너뛴다
+if [[ -z ${DEPLOY_LOCK_HELD:-} ]]; then
+  if command -v flock >/dev/null 2>&1; then
+    HERE=$(pwd)
+    flock -n "$HERE" true || log "another deploy is running, waiting up to ${LOCK_WAIT_SECONDS}s"
+    rc=0
+    DEPLOY_LOCK_HELD=1 flock -o -w "$LOCK_WAIT_SECONDS" -E 75 "$HERE" "$HERE/deploy.sh" "$@" || rc=$?
+    [[ $rc -ne 75 ]] || log "lock timeout, nothing changed"
+    exit "$rc"
   fi
-else
   log "WARN: no flock (local only), deploys are not serialized"
 fi
 
