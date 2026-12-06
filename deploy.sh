@@ -75,7 +75,7 @@ set_tag() { # $1 = 태그
 }
 
 # 3. 이미지 받기 (ECR이면 로그인부터. 로그인 토큰은 12시간짜리라 배포마다 받는다)
-PREV_TAG=$(env_get "$TAG_KEY")
+PREV_TAG=$(env_get "$TAG_KEY")   # 되돌릴 때 쓸 지금 버전
 set_tag "$TAG"
 ECR_REGISTRY=$(env_get ECR_REGISTRY)
 if [[ $ECR_REGISTRY == *.amazonaws.com ]]; then
