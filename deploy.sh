@@ -1,93 +1,152 @@
 #!/usr/bin/env bash
-# usage: ./deploy.sh init                  # upstreams/*.caddy 없으면 blue로 생성
-#        ./deploy.sh <backend|frontend> <tag>
-# 쉬고 있는 쪽(blue/green)에 새 태그를 띄우고, 헬스 체크를 통과하면 Caddy를 그쪽으로 돌린다.
+# usage: ./deploy.sh <backend|frontend> <tag>
+#
+# 롤링 배포 (12/1 결정)
+#   떠 있는 개수(개발 1개, 운영 2개)만큼 한 개씩:
+#   Caddy에서 빼기 → 새 태그로 교체 → 헬스 체크 → Caddy에 다시 넣기
+#   실패하면 그 자리만 옛 태그로 되돌리고 멈춘다. 이미 바뀐 자리는 그대로 두고, 롤백은 사람이 정한다.
+#   1개(개발)일 때는 빼 둘 곳이 없어서 교체하는 동안 잠깐 끊긴다.
 set -euo pipefail
+export MSYS_NO_PATHCONV=1   # 윈도 Git Bash에서 /etc/... 경로가 바뀌지 않게 (리눅스에선 영향 없음)
 
-HEALTH_RETRIES=${HEALTH_RETRIES:-30}   # 2초 간격
-DRAIN_SECONDS=${DRAIN_SECONDS:-5}      # 전환 후 이전 쪽 요청이 끝날 때까지 기다리는 시간
+HEALTH_RETRIES=${HEALTH_RETRIES:-45}   # 2초 간격 → 최대 90초 (로컬 측정: 기동 약 16초)
+DRAIN_SECONDS=${DRAIN_SECONDS:-5}      # Caddy에서 뺀 뒤, 그 자리로 가던 요청이 끝날 때까지 기다리는 시간
+
+LOCK_WAIT_SECONDS=${LOCK_WAIT_SECONDS:-600}  # 앞 배포를 기다리는 최대 시간 (2개 롤링 최악 약 4분)
 
 cd "$(dirname "$0")"
 
-# upstreams/*.caddy는 서버마다 지금 살아 있는 쪽이 달라서 git에 올리지 않고 여기서 만든다
-write_upstream() { # $1 = backend|frontend, $2 = blue|green
-  mkdir -p upstreams
-  case $1 in
-    backend)  printf 'handle /api/* {\n\treverse_proxy backend-%s:8080\n}\n' "$2" ;;
-    frontend) printf 'handle {\n\treverse_proxy frontend-%s:3000\n}\n' "$2" ;;
-  esac > "upstreams/$1.caddy"
-}
-
-if [[ ${1:-} == init ]]; then
-  for s in backend frontend; do
-    [[ -f upstreams/$s.caddy ]] || { write_upstream "$s" blue; echo "created upstreams/$s.caddy (blue)"; }
-  done
-  exit 0
-fi
-
 SERVICE=${1:-}
 TAG=${2:-}
-[[ $SERVICE =~ ^(backend|frontend)$ ]] || { echo "usage: $0 init | $0 <backend|frontend> <tag>"; exit 1; }
+[[ $SERVICE =~ ^(backend|frontend)$ ]] || { echo "usage: $0 <backend|frontend> <tag>"; exit 1; }
 [[ $TAG =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid tag: $TAG"; exit 1; }
 
 START=$(date +%s)
 log() { echo "[deploy $SERVICE:$TAG +$(( $(date +%s) - START ))s] $*"; }
 
+# 0. 한 서버에서 배포는 한 번에 하나만 (backend·frontend가 동시에 머지되면 둘 다 .env를 고치다 한쪽 태그가 사라진다)
+#    GitHub Actions의 concurrency는 레포 안에서만 막아서, 레포가 다른 둘은 여기서 막는다
+#    flock은 프로세스가 죽으면 잠금이 저절로 풀린다. 윈도 Git Bash에는 flock이 없어서 로컬에서만 건너뛴다
+if command -v flock >/dev/null 2>&1; then
+  exec 9>.deploy.lock
+  if ! flock -n 9; then
+    log "another deploy is running, waiting up to ${LOCK_WAIT_SECONDS}s"
+    flock -w "$LOCK_WAIT_SECONDS" 9 || { log "lock timeout, nothing changed"; exit 1; }
+  fi
+else
+  log "WARN: no flock (local only), deploys are not serialized"
+fi
+
 case $SERVICE in
-  backend)  PORT=8080; HEALTH_PATH=/actuator/health ;;
-  frontend) PORT=3000; HEALTH_PATH=/ ;;
+  backend)  PORT=8080; HEALTH_PATH=/actuator/health; ROUTE='/api/*' ;;
+  frontend) PORT=3000; HEALTH_PATH=/;               ROUTE='' ;;
 esac
+TAG_KEY=$(echo "${SERVICE}_TAG" | tr '[:lower:]' '[:upper:]')
+
+# .env 값 읽기 (없으면 빈 값)
+env_get() { grep -E "^$1=" .env | tail -1 | cut -d= -f2- || true; }
 
 # 1. 최신 infra 설정 받기 (upstream이 있을 때만)
 if git rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
   git pull --ff-only -q
 fi
 
-# 2. 지금 살아 있는 쪽과 반대쪽 정하기
-UPSTREAM=upstreams/$SERVICE.caddy
-[[ -f $UPSTREAM ]] || write_upstream "$SERVICE" blue
-if grep -q "$SERVICE-blue" "$UPSTREAM"; then
-  OLD=blue; NEW=green
-else
-  OLD=green; NEW=blue
-fi
-log "live=$OLD -> deploy to $NEW"
+# 2. 이 서버에 떠 있어야 하는 자리 (COMPOSE_PROFILES에 replica2가 있으면 2개)
+mapfile -t REPLICAS < <(docker compose config --services | grep -E "^$SERVICE-[0-9]+$" | sort)
+[[ ${#REPLICAS[@]} -gt 0 ]] || { log "no $SERVICE service in compose"; exit 1; }
+log "replicas: ${REPLICAS[*]}"
 
-# 3. 반대쪽 태그를 .env에 쓰고 띄우기
-TAG_KEY=$(echo "${SERVICE}_${NEW}_TAG" | tr '[:lower:]' '[:upper:]')
-PREV_TAG=$(grep "^$TAG_KEY=" .env | cut -d= -f2 || true)
-if grep -q "^$TAG_KEY=" .env; then
-  sed -i "s/^$TAG_KEY=.*/$TAG_KEY=$TAG/" .env
-else
-  echo "$TAG_KEY=$TAG" >> .env
-fi
+# Caddy가 요청을 보낼 자리를 파일로 쓰고 다시 읽게 한다
+# upstreams/*.caddy는 서버마다 상태가 달라서 git에 안 올린다
+write_upstream() { # $@ = 요청을 받을 자리들
+  mkdir -p upstreams
+  local targets="" t
+  for t in "$@"; do targets+=" $t:$PORT"; done
+  {
+    if [[ -n $ROUTE ]]; then printf 'handle %s {\n' "$ROUTE"; else printf 'handle {\n'; fi
+    printf '\treverse_proxy%s {\n' "$targets"
+    printf '\t\tlb_try_duration 5s\n'   # 한 자리가 실패하면 5초 동안 다른 자리로 다시 시도
+    printf '\t}\n}\n'
+  } > "upstreams/$SERVICE.caddy"
+}
+reload_caddy() { docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile >/dev/null; }
 
-docker compose pull -q "$SERVICE-$NEW"
-docker compose up -d --no-deps "$SERVICE-$NEW"
+healthy() { # $1 = 자리. Caddy 컨테이너 안에서 같은 네트워크로 확인
+  for _ in $(seq 1 "$HEALTH_RETRIES"); do
+    if docker compose exec -T caddy wget -q -O /dev/null "http://$1:$PORT$HEALTH_PATH" 2>/dev/null; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
 
-# 4. 헬스 체크 (Caddy 컨테이너 안에서 같은 네트워크로 확인)
-log "health check http://$SERVICE-$NEW:$PORT$HEALTH_PATH"
-healthy=0
-for _ in $(seq 1 "$HEALTH_RETRIES"); do
-  if docker compose exec -T caddy wget -q -O /dev/null "http://$SERVICE-$NEW:$PORT$HEALTH_PATH" 2>/dev/null; then
-    healthy=1; break
+set_tag() { # $1 = 태그
+  if grep -q "^$TAG_KEY=" .env; then
+    sed -i "s/^$TAG_KEY=.*/$TAG_KEY=$1/" .env
+  else
+    echo "$TAG_KEY=$1" >> .env
   fi
-  sleep 2
-done
+}
 
-if [[ $healthy != 1 ]]; then
-  log "health check failed, keep $OLD"
-  docker compose stop "$SERVICE-$NEW"
-  sed -i "s/^$TAG_KEY=.*/$TAG_KEY=${PREV_TAG:-dev}/" .env
+# 3. 이미지 받기 (ECR이면 로그인부터. 로그인 토큰은 12시간짜리라 배포마다 받는다)
+PREV_TAG=$(env_get "$TAG_KEY")   # 되돌릴 때 쓸 지금 버전
+set_tag "$TAG"
+ECR_REGISTRY=$(env_get ECR_REGISTRY)
+if [[ $ECR_REGISTRY == *.amazonaws.com ]]; then
+  REGION=$(echo "$ECR_REGISTRY" | sed -E 's/^[0-9]+\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com$/\1/')
+  aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY" >/dev/null
+fi
+if [[ -n $ECR_REGISTRY ]] && ! docker compose pull -q "${REPLICAS[@]}"; then
+  log "pull failed, nothing changed"
+  set_tag "${PREV_TAG:-dev}"
   exit 1
 fi
 
-# 5. Caddy를 새 쪽으로 전환
-write_upstream "$SERVICE" "$NEW"
-docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
-log "switched to $NEW"
+# 4. 한 자리씩 교체
+UPDATED=()
+for r in "${REPLICAS[@]}"; do
+  others=()
+  for o in "${REPLICAS[@]}"; do [[ $o == "$r" ]] || others+=("$o"); done
 
-# 6. 처리 중인 요청을 기다렸다가 이전 쪽 종료
-sleep "$DRAIN_SECONDS"
-docker compose stop "$SERVICE-$OLD"
-log "done"
+  if [[ ${#others[@]} -gt 0 ]]; then
+    # 남는 자리가 아직 켜지는 중이면 빼는 순간 받을 곳이 없다 (12/6 리허설에서 502 2번)
+    for o in "${others[@]}"; do
+      if ! HEALTH_RETRIES=1 healthy "$o"; then
+        log "$o is not healthy, keep $r in Caddy and stop (nothing changed)"
+        set_tag "${PREV_TAG:-dev}"
+        exit 1
+      fi
+    done
+    write_upstream "${others[@]}"
+    reload_caddy
+    log "$r out of Caddy, wait ${DRAIN_SECONDS}s"
+    sleep "$DRAIN_SECONDS"
+  fi
+
+  # 태그가 바뀌었으니 compose가 이 자리만 새 이미지로 다시 만든다 (옛 컨테이너는 SIGTERM으로 정상 종료)
+  docker compose up -d --no-deps "$r"
+  log "$r recreated, health check http://$r:$PORT$HEALTH_PATH"
+
+  if ! healthy "$r"; then
+    log "$r health check failed -> $r back to ${PREV_TAG:-dev}, stop here"
+    set_tag "${PREV_TAG:-dev}"
+    docker compose up -d --no-deps "$r"
+    healthy "$r" || log "WARN: $r is not healthy on ${PREV_TAG:-dev} either"
+    write_upstream "${REPLICAS[@]}"
+    reload_caddy
+    if [[ ${#UPDATED[@]} -gt 0 ]]; then
+      log "WARN: ${UPDATED[*]} still on $TAG. to roll back all: ./deploy.sh $SERVICE ${PREV_TAG:-dev}"
+    else
+      log "all replicas still on ${PREV_TAG:-dev}"
+    fi
+    exit 1
+  fi
+
+  write_upstream "${REPLICAS[@]}"
+  reload_caddy
+  UPDATED+=("$r")
+  log "$r ok, back in Caddy"
+done
+
+log "done (${PREV_TAG:-none} -> $TAG)"
