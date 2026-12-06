@@ -95,6 +95,14 @@ for r in "${REPLICAS[@]}"; do
   for o in "${REPLICAS[@]}"; do [[ $o == "$r" ]] || others+=("$o"); done
 
   if [[ ${#others[@]} -gt 0 ]]; then
+    # 남는 자리가 아직 켜지는 중이면 빼는 순간 받을 곳이 없다 (12/6 리허설에서 502 2번)
+    for o in "${others[@]}"; do
+      if ! HEALTH_RETRIES=1 healthy "$o"; then
+        log "$o is not healthy, keep $r in Caddy and stop (nothing changed)"
+        set_tag "${PREV_TAG:-dev}"
+        exit 1
+      fi
+    done
     write_upstream "${others[@]}"
     reload_caddy
     log "$r out of Caddy, wait ${DRAIN_SECONDS}s"
