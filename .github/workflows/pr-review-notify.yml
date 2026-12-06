@@ -11,7 +11,7 @@ name: PR 리뷰 요청 디스코드 알림
 #     없으면 멘션 대신 GitHub 아이디를 글자로 표시합니다.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, ready_for_review, review_requested]
 
 permissions:
