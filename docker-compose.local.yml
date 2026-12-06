@@ -1,15 +1,16 @@
-# local only: GHCR 이미지 대신 whoami
-services:
-  backend-blue:
-    image: traefik/whoami:v1.11.0
-    command: ["--port", "8080", "--name", "backend-blue"]
-  backend-green:
-    image: traefik/whoami:v1.11.0
-    command: ["--port", "8080", "--name", "backend-green"]
+# local only: ECR 대신 내 PC에서 만든 이미지로 롤링을 연습한다
+# - backend: backend 레포에서 docker build -t milero-backend:<태그> . 로 만든 이미지
+# - frontend: 가짜 컨테이너(whoami)
+x-local-backend: &local-backend
+  image: milero-backend:${BACKEND_TAG:-local}
+  pull_policy: never
 
-  frontend-blue:
-    image: traefik/whoami:v1.11.0
-    command: ["--port", "3000", "--name", "frontend-blue"]
-  frontend-green:
-    image: traefik/whoami:v1.11.0
-    command: ["--port", "3000", "--name", "frontend-green"]
+x-local-frontend: &local-frontend
+  image: traefik/whoami:v1.11.0
+  command: ["--port", "3000"]
+
+services:
+  backend-1: *local-backend
+  backend-2: *local-backend
+  frontend-1: *local-frontend
+  frontend-2: *local-frontend
