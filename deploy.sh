@@ -6,6 +6,7 @@
 #   Caddy에서 빼기 → 새 태그로 교체 → 헬스 체크 → Caddy에 다시 넣기
 #   실패하면 그 자리만 옛 태그로 되돌리고 멈춘다. 이미 바뀐 자리는 그대로 두고, 롤백은 사람이 정한다.
 #   1개(개발)일 때는 빼 둘 곳이 없어서 교체하는 동안 잠깐 끊긴다.
+#   안 떠 있는 자리(새 서버, 꺼진 자리)는 요청을 안 받고 있으니 먼저 바로 올린다.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1   # 윈도 Git Bash에서 /etc/... 경로가 바뀌지 않게 (리눅스에선 영향 없음)
 
@@ -94,6 +95,12 @@ set_tag() { # $1 = 태그
   fi
 }
 
+# 헬스 체크와 요청 전달을 Caddy가 하므로, 새 서버라 Caddy·DB가 안 떠 있으면 먼저 띄운다 (떠 있으면 건드리지 않는다)
+if ! docker compose ps --status running --services | grep -qx caddy; then
+  log "caddy is not running, start caddy and postgres first"
+  docker compose up -d caddy postgres
+fi
+
 # 3. 이미지 받기 (ECR이면 로그인부터. 로그인 토큰은 12시간짜리라 배포마다 받는다)
 PREV_TAG=$(env_get "$TAG_KEY")   # 되돌릴 때 쓸 지금 버전
 set_tag "$TAG"
@@ -108,17 +115,34 @@ if [[ -n $ECR_REGISTRY ]] && ! docker compose pull -q "${REPLICAS[@]}"; then
   exit 1
 fi
 
-# 4. 한 자리씩 교체
-UPDATED=()
-for r in "${REPLICAS[@]}"; do
-  others=()
-  for o in "${REPLICAS[@]}"; do [[ $o == "$r" ]] || others+=("$o"); done
+# 4. 지금 떠 있는 자리 (새 서버, 꺼졌거나 죽은 자리는 빠진다)
+#    안 떠 있는 자리는 요청을 받고 있지 않으니 Caddy에서 뺄 필요 없이 바로 올린다. 그래서 먼저 처리한다.
+#    새 서버(12/7 운영 첫 배포)는 전부 안 떠 있어서, "남는 자리가 건강한가" 확인에 걸려 멈추던 문제가 이걸로 풀린다
+mapfile -t RUNNING < <(docker compose ps --status running --services | grep -E "^$SERVICE-[0-9]+$" | sort || true)
+running() { local x; for x in "${RUNNING[@]}"; do [[ $x == "$1" ]] && return 0; done; return 1; }
+ORDER=()
+for r in "${REPLICAS[@]}"; do running "$r" || ORDER+=("$r"); done
+for r in "${REPLICAS[@]}"; do running "$r" && ORDER+=("$r"); done
+LIVE=("${RUNNING[@]}")   # Caddy가 요청을 보내도 되는 자리
+add_live() { local x; for x in "${LIVE[@]}"; do [[ $x == "$1" ]] && return 0; done; LIVE+=("$1"); }
+point_caddy() { # LIVE로 요청을 보낸다. 받을 자리가 하나도 없으면 파일을 그대로 둔다
+  [[ ${#LIVE[@]} -gt 0 ]] || return 0
+  write_upstream "${LIVE[@]}"
+  reload_caddy
+}
+[[ ${#RUNNING[@]} -gt 0 ]] || log "no $SERVICE running yet (first deploy), start all"
 
-  if [[ ${#others[@]} -gt 0 ]]; then
+# 5. 한 자리씩 교체
+UPDATED=()
+for r in "${ORDER[@]}"; do
+  others=()
+  for o in "${LIVE[@]}"; do [[ $o == "$r" ]] || others+=("$o"); done
+
+  if running "$r" && [[ ${#others[@]} -gt 0 ]]; then
     # 남는 자리가 아직 켜지는 중이면 빼는 순간 받을 곳이 없다 (12/6 리허설에서 502 2번)
     for o in "${others[@]}"; do
       if ! HEALTH_RETRIES=1 healthy "$o"; then
-        log "$o is not healthy, keep $r in Caddy and stop (nothing changed)"
+        log "$o is not healthy, keep $r in Caddy and stop (updated: ${UPDATED[*]:-none})"
         set_tag "${PREV_TAG:-dev}"
         exit 1
       fi
@@ -134,12 +158,17 @@ for r in "${REPLICAS[@]}"; do
   log "$r recreated, health check http://$r:$PORT$HEALTH_PATH"
 
   if ! healthy "$r"; then
-    log "$r health check failed -> $r back to ${PREV_TAG:-dev}, stop here"
     set_tag "${PREV_TAG:-dev}"
-    docker compose up -d --no-deps "$r"
-    healthy "$r" || log "WARN: $r is not healthy on ${PREV_TAG:-dev} either"
-    write_upstream "${REPLICAS[@]}"
-    reload_caddy
+    if running "$r"; then
+      log "$r health check failed -> $r back to ${PREV_TAG:-dev}, stop here"
+      docker compose up -d --no-deps "$r"
+      healthy "$r" || log "WARN: $r is not healthy on ${PREV_TAG:-dev} either"
+    else
+      # 원래 안 떠 있던 자리: 되돌릴 옛 컨테이너가 없으니 멈춰 두고, 요청은 떠 있던 자리로만 보낸다
+      log "$r health check failed -> stop $r (it was not running before), stop here"
+      docker compose stop "$r" >/dev/null 2>&1 || true
+    fi
+    point_caddy
     if [[ ${#UPDATED[@]} -gt 0 ]]; then
       log "WARN: ${UPDATED[*]} still on $TAG. to roll back all: ./deploy.sh $SERVICE ${PREV_TAG:-dev}"
     else
@@ -148,8 +177,8 @@ for r in "${REPLICAS[@]}"; do
     exit 1
   fi
 
-  write_upstream "${REPLICAS[@]}"
-  reload_caddy
+  add_live "$r"
+  point_caddy
   UPDATED+=("$r")
   log "$r ok, back in Caddy"
 done
