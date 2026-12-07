@@ -95,11 +95,14 @@ set_tag() { # $1 = 태그
   fi
 }
 
-# 헬스 체크와 요청 전달을 Caddy가 하므로, 새 서버라 Caddy·DB가 안 떠 있으면 먼저 띄운다 (떠 있으면 건드리지 않는다)
-if ! docker compose ps --status running --services | grep -qx caddy; then
-  log "caddy is not running, start caddy and postgres first"
-  docker compose up -d caddy postgres
-fi
+# 헬스 체크와 요청 전달을 Caddy가 하므로, Caddy·DB 중 안 떠 있는 것만 먼저 띄운다
+# 떠 있는 것은 건드리지 않는다 (같이 up 하면 설정이 바뀐 DB가 다시 만들어질 수 있다)
+for s in postgres caddy; do
+  if ! docker compose ps --status running --services | grep -qx "$s"; then
+    log "$s is not running, start $s first"
+    docker compose up -d "$s"
+  fi
+done
 
 # 3. 이미지 받기 (ECR이면 로그인부터. 로그인 토큰은 12시간짜리라 배포마다 받는다)
 PREV_TAG=$(env_get "$TAG_KEY")   # 되돌릴 때 쓸 지금 버전
@@ -118,7 +121,14 @@ fi
 # 4. 지금 떠 있는 자리 (새 서버, 꺼졌거나 죽은 자리는 빠진다)
 #    안 떠 있는 자리는 요청을 받고 있지 않으니 Caddy에서 뺄 필요 없이 바로 올린다. 그래서 먼저 처리한다.
 #    새 서버(12/7 운영 첫 배포)는 전부 안 떠 있어서, "남는 자리가 건강한가" 확인에 걸려 멈추던 문제가 이걸로 풀린다
-mapfile -t RUNNING < <(docker compose ps --status running --services | grep -E "^$SERVICE-[0-9]+$" | sort || true)
+#    떠 있어도 지금 쓰는 자리(REPLICAS)가 아니면 뺀다. 2개 → 1개로 줄였는데 backend-2가 남아 있으면
+#    compose ps에는 계속 나와서, 빼지 않으면 Caddy가 옛 버전 backend-2로도 요청을 보낸다
+mapfile -t RUNNING_ALL < <(docker compose ps --status running --services | grep -E "^$SERVICE-[0-9]+$" | sort || true)
+in_replicas() { local x; for x in "${REPLICAS[@]}"; do [[ $x == "$1" ]] && return 0; done; return 1; }
+RUNNING=()
+for r in "${RUNNING_ALL[@]}"; do
+  if in_replicas "$r"; then RUNNING+=("$r"); else log "WARN: $r is running but not in COMPOSE_PROFILES, keep it out of Caddy (stop it by hand)"; fi
+done
 running() { local x; for x in "${RUNNING[@]}"; do [[ $x == "$1" ]] && return 0; done; return 1; }
 ORDER=()
 for r in "${REPLICAS[@]}"; do running "$r" || ORDER+=("$r"); done
