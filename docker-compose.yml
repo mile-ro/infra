@@ -56,6 +56,38 @@ services:
       - pgdata:/var/lib/postgresql
     # ports 없음: DB는 외부에 열지 않음
 
+  # 서버 지표 수집기 (infra#6). .env의 COMPOSE_PROFILES에 metrics를 넣은 서버에서만 뜬다 (예: replica2,metrics)
+  # Grafana Cloud 주소 · 토큰이 있어야 하니까, 넣기 전에는 안 뜨게 profile로 둔다
+  alloy:
+    image: grafana/alloy:v1.22.0
+    profiles: [metrics]
+    restart: unless-stopped
+    mem_limit: 200m   # 로컬 측정 약 50MB
+    # 이미지 안의 alloy 사용자. root로 띄우면 / 마운트로 서버의 /etc/shadow · .env까지 읽혀서 (infra#17 리뷰)
+    # root로 한 번 띄웠던 alloy_data 볼륨은 권한이 안 맞으니 지우고 다시 띄운다
+    user: "473:473"
+    # 서버 지표의 instance 라벨이 된다. 정하지 않으면 컨테이너 ID라서 다시 만들 때마다 바뀐다
+    hostname: milero-${METRICS_ENV:-dev}
+    command: ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+    # .env를 통째로 넘기지 않는다. 필요한 값만 (DB 계정은 연결 수를 세는 데만 쓴다)
+    environment:
+      METRICS_ENV: ${METRICS_ENV:-dev}
+      GRAFANA_PROM_URL: ${GRAFANA_PROM_URL:-}
+      GRAFANA_PROM_USER: ${GRAFANA_PROM_USER:-}
+      GRAFANA_PROM_TOKEN: ${GRAFANA_PROM_TOKEN:-}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - alloy_data:/var/lib/alloy/data
+      # 서버 전체 CPU · 메모리 · 디스크를 보려고 호스트를 읽기 전용으로 (docker.sock은 안 넘긴다)
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro
+    # ports 없음: 밖에서 닿을 일이 없다
+
 volumes:
   caddy_data:
   pgdata:
+  alloy_data:
