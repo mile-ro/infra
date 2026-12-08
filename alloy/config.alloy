@@ -1,7 +1,8 @@
 // 서버 지표를 모아 Grafana Cloud로 보낸다 (infra#6, 12/1 멘토링 "부하 테스트 대신 모니터링으로 버티지 못할 때를 미리 안다")
 // - 서버(EC2): CPU · 메모리 · 디스크
 // - Caddy: 들어오는 모든 요청의 상태 코드(5xx) · 응답 시간. 프론트·백엔드 둘 다 여기를 지난다
-// - Spring: DB 연결 수(Hikari) · API별 요청 수 · 응답 시간 · JVM 메모리
+// - Postgres: DB 연결 수 (백엔드 2개 · 관리 접속까지 전부 Postgres 쪽에서 센다)
+// - Spring: DB 연결 풀(Hikari) · API별 요청 수 · 응답 시간 · JVM 메모리
 // 1분마다 한 번만 모은다. Grafana Cloud 무료 한도(활성 시계열 1만 개, 1분에 1번 기준)에 맞춘다
 
 prometheus.exporter.unix "host" {
@@ -27,8 +28,41 @@ prometheus.scrape "host" {
 prometheus.scrape "caddy" {
   targets         = [{"__address__" = "caddy:2020", "instance" = "caddy"}]
   scrape_interval = "60s"
-  forward_to      = [prometheus.relabel.instance.receiver]
+  forward_to      = [prometheus.relabel.caddy_drop.receiver]
   job_name        = "caddy"
+}
+
+// 요청 · 응답 크기 히스토그램은 알림에 안 써서 버린다. Caddy 시계열이 절반 가까이 준다 (infra#17 리뷰)
+prometheus.relabel "caddy_drop" {
+  forward_to = [prometheus.relabel.instance.receiver]
+  rule {
+    source_labels = ["__name__"]
+    regex         = "caddy_http_(request|response)_size_bytes_.*"
+    action        = "drop"
+  }
+}
+
+// DB 연결 수는 Postgres에서 직접 센다 (pg_stat_database_numbackends). 최대 100개 중 몇 개인지가 12/24 밤 증설 판단 근거
+prometheus.exporter.postgres "db" {
+  data_source_names  = [string.format("postgresql://%s:%s@postgres:5432/%s?sslmode=disable", sys.env("POSTGRES_USER"), sys.env("POSTGRES_PASSWORD"), sys.env("POSTGRES_DB"))]
+  enabled_collectors = ["stat_database"]
+}
+
+prometheus.scrape "db" {
+  targets         = prometheus.exporter.postgres.db.targets
+  scrape_interval = "60s"
+  job_name        = "postgres"
+  forward_to      = [prometheus.relabel.db_keep.receiver]
+}
+
+// 기본 지표(pg_settings 등)는 시계열이 수백 개라, 살았나 · 연결 수 · 최대 연결 수만 남긴다
+prometheus.relabel "db_keep" {
+  forward_to = [prometheus.relabel.instance.receiver]
+  rule {
+    source_labels = ["__name__"]
+    regex         = "pg_up|pg_stat_database_numbackends|pg_settings_max_connections"
+    action        = "keep"
+  }
 }
 
 // 백엔드는 개발 1개 · 운영 2개라서 이름으로 찾는다. 안 떠 있는 자리는 목록에서 빠질 뿐 실패로 안 잡힌다

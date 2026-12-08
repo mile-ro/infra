@@ -63,15 +63,21 @@ services:
     profiles: [metrics]
     restart: unless-stopped
     mem_limit: 200m   # 로컬 측정 약 50MB
+    # 이미지 안의 alloy 사용자. root로 띄우면 / 마운트로 서버의 /etc/shadow · .env까지 읽혀서 (infra#17 리뷰)
+    # root로 한 번 띄웠던 alloy_data 볼륨은 권한이 안 맞으니 지우고 다시 띄운다
+    user: "473:473"
     # 서버 지표의 instance 라벨이 된다. 정하지 않으면 컨테이너 ID라서 다시 만들 때마다 바뀐다
     hostname: milero-${METRICS_ENV:-dev}
     command: ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
-    # .env를 통째로 넘기지 않는다 (DB 비밀번호 등). 필요한 값만
+    # .env를 통째로 넘기지 않는다. 필요한 값만 (DB 계정은 연결 수를 세는 데만 쓴다)
     environment:
       METRICS_ENV: ${METRICS_ENV:-dev}
       GRAFANA_PROM_URL: ${GRAFANA_PROM_URL:-}
       GRAFANA_PROM_USER: ${GRAFANA_PROM_USER:-}
       GRAFANA_PROM_TOKEN: ${GRAFANA_PROM_TOKEN:-}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
     volumes:
       - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
       - alloy_data:/var/lib/alloy/data
