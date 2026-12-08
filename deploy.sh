@@ -97,7 +97,8 @@ set_tag() { # $1 = 태그
 
 # 헬스 체크와 요청 전달을 Caddy가 하므로, Caddy·DB 중 안 떠 있는 것만 먼저 띄운다
 # 떠 있는 것은 건드리지 않는다 (같이 up 하면 설정이 바뀐 DB가 다시 만들어질 수 있다)
-for s in postgres caddy; do
+# 지표 수집기(alloy)는 COMPOSE_PROFILES에 metrics가 있는 서버에서만 같이 띄운다
+for s in postgres caddy $(docker compose config --services | grep -x alloy || true); do
   if ! docker compose ps --status running --services | grep -qx "$s"; then
     log "$s is not running, start $s first"
     docker compose up -d "$s"
