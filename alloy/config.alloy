@@ -3,6 +3,7 @@
 // - Caddy: 들어오는 모든 요청의 상태 코드(5xx) · 응답 시간. 프론트·백엔드 둘 다 여기를 지난다
 // - Postgres: DB 연결 수 (백엔드 2개 · 관리 접속까지 전부 Postgres 쪽에서 센다)
 // - Spring: DB 연결 풀(Hikari) · API별 요청 수 · 응답 시간 · JVM 메모리
+// - 페이지별 응답 시간: Caddy 접근 로그에서 (12/9, 아래 loki.process "pages")
 // 1분마다 한 번만 모은다. Grafana Cloud 무료 한도(활성 시계열 1만 개, 1분에 1번 기준)에 맞춘다
 
 prometheus.exporter.unix "host" {
@@ -86,6 +87,82 @@ prometheus.scrape "backend" {
   scrape_interval = "60s"
   forward_to      = [prometheus.relabel.instance.receiver]
   job_name        = "backend"
+}
+
+// 페이지별 응답 시간 (12/8 멘토링 "페이지·API마다 정상 기준이 다르니 나눠서 재라", 웹 부하가 백엔드보다 클 것)
+// Caddy 지표에는 경로가 없어서, Caddy 접근 로그(경로 · 상태 코드 · 걸린 시간)를 읽어 지표로 바꾼다.
+// 로그 원문은 Grafana Cloud로 보내지 않고 숫자(지표)만 보낸다
+local.file_match "caddy_access" {
+  path_targets = [{"__path__" = "/var/log/caddy/access.log"}]
+}
+
+loki.source.file "caddy_access" {
+  targets    = local.file_match.caddy_access.targets
+  forward_to = [loki.process.pages.receiver]
+}
+
+loki.process "pages" {
+  stage.json {
+    expressions = {uri = "request.uri", status = "status", duration = "duration"}
+  }
+
+  // API는 백엔드 지표(http_server_requests)에 경로별로 이미 있어서 뺀다
+  stage.drop {
+    source     = "uri"
+    expression = "^/api/.*"
+  }
+
+  // 경로를 페이지 단위로 묶는다. 토큰 · 마일맵 id가 라벨에 들어가면 시계열이 끝없이 늘고, 토큰이 새 나간다.
+  // 목록에 없는 경로(봇이 찌르는 /wp-admin 등)는 other 하나로 모은다
+  stage.template {
+    source   = "route"
+    template = `{{ $p := regexReplaceAll "^([^?#]*).*$" .uri "${1}" }}{{ $p = regexReplaceAll "^/m/.*$" $p "/m/[token]" }}{{ $p = regexReplaceAll "^/c/[^/]+/write$" $p "/c/[id]/write" }}{{ $p = regexReplaceAll "^/c/[^/]+$" $p "/c/[id]" }}{{ $p = regexReplaceAll "^/_next/static/.*$" $p "/_next/static" }}{{ $p = regexReplaceAll "^/_next/image$" $p "/_next/image" }}{{ $p = regexReplaceAll "^/.*\\.(png|jpg|jpeg|webp|svg|ico|txt|xml|webmanifest)$" $p "/static-file" }}{{ if eq (regexReplaceAll "^(/|/start|/map|/map/open|/m/\\[token\\]|/c/\\[id\\]|/c/\\[id\\]/write|/_next/static|/_next/image|/static-file)$" $p "") "" }}{{ $p }}{{ else }}other{{ end }}`
+  }
+
+  stage.template {
+    source   = "code"
+    template = `{{ regexReplaceAll "^([1-5]).*$" (printf "%v" .status) "${1}xx" }}`
+  }
+
+  stage.labels {
+    values = {route = "", code = ""}
+  }
+
+  // 이름 앞에 loki_process_custom_ 이 붙는다 → loki_process_custom_page_duration_seconds_bucket{route, code}
+  stage.metrics {
+    metric.histogram {
+      name              = "page_duration_seconds"
+      description       = "Caddy가 잰 페이지 응답 시간 (Next 서버 렌더링 포함)"
+      source            = "duration"
+      // 0.01 · 0.025까지 나눈다. 백엔드처럼 0.1초부터 시작하면 빠른 페이지의 p95가 전부 95ms로 똑같이 찍힌다
+      buckets           = [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5]
+      max_idle_duration = "24h"
+    }
+  }
+
+  forward_to = []
+}
+
+// 위 stage.metrics 지표는 Alloy 자기 지표 주소에 생긴다. 거기서 페이지 지표만 가져간다
+prometheus.scrape "pages" {
+  targets         = [{"__address__" = "127.0.0.1:12345", "instance" = "caddy-access-log"}]
+  scrape_interval = "60s"
+  job_name        = "pages"
+  forward_to      = [prometheus.relabel.pages_keep.receiver]
+}
+
+prometheus.relabel "pages_keep" {
+  forward_to = [prometheus.relabel.instance.receiver]
+  rule {
+    source_labels = ["__name__"]
+    regex         = "loki_process_custom_page_duration_seconds_.*"
+    action        = "keep"
+  }
+  // 로그 파일 이름 · Alloy 내부 이름은 쓸 데가 없어서 뺀다
+  rule {
+    regex  = "filename|component_id|component_path"
+    action = "labeldrop"
+  }
 }
 
 // Grafana Cloud 쪽 알림 규칙이 env · service 라벨로 디스코드 채널을 고른다 (외부 체크와 같은 라벨)
