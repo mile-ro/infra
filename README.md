@@ -119,9 +119,10 @@ backend 앱 설정(세션 쿠키, 요청 제한 등)은 [backend README](https:/
 
 ## 지표 (Alloy → Grafana Cloud)
 
-- `.env`의 `COMPOSE_PROFILES`에 `metrics`를 넣고 `METRICS_ENV` · `GRAFANA_PROM_URL` · `GRAFANA_PROM_USER` · `GRAFANA_PROM_TOKEN`을 채우면 `alloy` 컨테이너가 뜹니다
+- `.env`의 `COMPOSE_PROFILES`에 `metrics`를 넣고 `METRICS_ENV` · `GRAFANA_PROM_URL` · `GRAFANA_PROM_USER` · `GRAFANA_PROM_TOKEN`을 채우면 `alloy` 컨테이너가 뜹니다. 토큰이 들어 있으니 `.env`는 `chmod 600`
 - backend `/actuator/prometheus`가 배포된 뒤에 켭니다. 먼저 켜면 backend가 꺼진 걸로 잡힙니다
 - 모으는 것: Caddy(상태 코드 · 응답 시간), backend(API별 응답 시간 · DB 풀 · JVM), Postgres(연결 수), 서버(CPU · 메모리 · 디스크). 1분 간격
+- 페이지별 응답 시간은 Caddy 접근 로그(`caddy_logs` 볼륨, 10MiB × 3개)를 Alloy가 읽어 만듭니다. 이 볼륨이 처음 생기는 배포에서는 restart가 아니라 `docker compose up -d caddy alloy`로 띄웁니다 (Caddy가 다시 만들어지며 몇 초 끊김 → 사람 적은 시간에)
 - Alloy는 이미지 안의 `alloy` 사용자로 뜨고 docker.sock을 받지 않습니다. 서버 `/proc` · `/sys` · `/`는 읽기 전용으로만
 - 대시보드: Grafana Cloud `milero` 폴더 「마일로 서버」(API · DB · EC2) · 「마일로 웹」(페이지 · 외부 체크). 알림 규칙도 `milero` 폴더에 있고, 라벨 `env` · `service=milero`로 디스코드 채널을 고릅니다
 
