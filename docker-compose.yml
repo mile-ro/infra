@@ -34,6 +34,8 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./upstreams:/etc/caddy/upstreams:ro
       - caddy_data:/data
+      # 접근 로그 (Caddyfile log). Alloy가 읽기 전용으로 같이 본다. 10MiB × 3개까지만 남는다
+      - caddy_logs:/var/log/caddy
 
   backend-1: *backend
   backend-2:
@@ -81,6 +83,8 @@ services:
     volumes:
       - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
       - alloy_data:/var/lib/alloy/data
+      # Caddy 접근 로그 → 페이지별 응답 시간 지표 (config.alloy)
+      - caddy_logs:/var/log/caddy:ro
       # 서버 전체 CPU · 메모리 · 디스크를 보려고 호스트를 읽기 전용으로 (docker.sock은 안 넘긴다)
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
@@ -91,3 +95,4 @@ volumes:
   caddy_data:
   pgdata:
   alloy_data:
+  caddy_logs:

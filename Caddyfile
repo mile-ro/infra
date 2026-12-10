@@ -7,6 +7,26 @@
 	request_body {
 		max_size 10MB
 	}
+	# 접근 로그: 페이지별 응답 시간을 재려고 켠다 (12/8 멘토링 "페이지마다 정상 기준이 다르다").
+	# Caddy 지표에는 경로가 없어서 메인 · 마일맵 · 편지 쓰기가 한 덩어리로 섞인다. 경로는 이 로그에만 있다.
+	# Alloy가 같은 볼륨에서 읽어 페이지별 지표로 바꾼다. 로그 자체는 서버 밖으로 보내지 않는다
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MiB
+			roll_keep 2
+			# Alloy가 alloy 사용자(473)로 읽어야 해서. 기본값 0600이면 root만 읽는다
+			mode 0644
+		}
+		# 지표에 필요한 건 경로 · 상태 코드 · 걸린 시간뿐이라 나머지는 남기지 않는다
+		format filter {
+			request>headers delete
+			resp_headers delete
+			request>remote_ip ip_mask 16 32
+			request>client_ip ip_mask 16 32
+			# 관리 링크 토큰은 파일에도 남기지 않는다
+			request>uri regexp ^/m/[^?#]* /m/[token]
+		}
+	}
 	import /etc/caddy/upstreams/*.caddy
 }
 
