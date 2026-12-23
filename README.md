@@ -89,6 +89,7 @@ docker compose ps                           # caddy, postgres, backend-1, fronte
 | `BACKEND_TAG` · `FRONTEND_TAG` | | `dev` | 지금 떠 있는 버전. `deploy.sh`가 고치므로 손대지 않음 |
 | `S3_BUCKET` · `KMS_KEY_ID` | O | - | backend 설정. 없으면 backend가 안 뜸 (로컬은 아무 값) |
 | `MANAGE_LINK_URL_PREFIX` · `SHARE_LINK_URL_PREFIX` | | `https://milero.kr/m/`, `/c/` | 바꿀 때만 줄을 추가. 빈 값으로 두면 안 됨 |
+| `ADMIN_PASSWORD` | 운영 O | (없음) | backend 관리자 화면 `/api/admin` 비밀번호(아이디 `admin`). 없으면 화면이 꺼짐(404). `openssl rand -base64 24` 같은 긴 값 |
 | `COMPOSE_PROFILES` | | (없음) | `replica2` = 서비스마다 2개, `metrics` = Alloy. 운영은 `replica2,metrics` |
 | `METRICS_ENV` | metrics면 O | `prod` / `dev` | 지표의 `env` 라벨. 알림 채널을 이걸로 고름 |
 | `GRAFANA_PROM_URL` · `GRAFANA_PROM_USER` · `GRAFANA_PROM_TOKEN` | metrics면 O | - | Grafana Cloud Hosted Prometheus. 토큰은 `metrics:write` 권한만 |
